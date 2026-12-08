@@ -171,6 +171,8 @@ class PanoStitcher:
         self.gain_comp = bool(gain_comp)
         self.gain_L = np.ones(3, dtype=np.float32)
         self.gain_R = np.ones(3, dtype=np.float32)
+        self.last_seam_mae = 0.0
+        self.last_luma_diff = 0.0
         self.rebuild()
 
     def rebuild(self):
@@ -201,6 +203,23 @@ class PanoStitcher:
         else:
             self.alpha = None
         self._compute_crop()
+
+        # Cat san bang map theo khung crop de cv2.remap khong tinh toan phan vien bi bo
+        self.precropped = False
+        if self.crop and self.x0 < self.lo and self.hi < self.x1:
+            self.mapL = (
+                np.ascontiguousarray(self.mapL[0][self.y0 : self.y1, self.x0 :]),
+                np.ascontiguousarray(self.mapL[1][self.y0 : self.y1, self.x0 :]),
+            )
+            self.mapR = (
+                np.ascontiguousarray(self.mapR[0][self.y0 : self.y1, : self.x1 - self.lo]),
+                np.ascontiguousarray(self.mapR[1][self.y0 : self.y1, : self.x1 - self.lo]),
+            )
+            self.lo -= self.x0
+            self.hi -= self.x0
+            self.W = self.out_w
+            self.H = self.out_h
+            self.precropped = True
 
     def _compute_crop(self):
         """Tim hinh chu nhat lon nhat khong chua pixel den (vung ngoai anh)."""
@@ -364,13 +383,19 @@ class PanoStitcher:
         if self.hi > self.lo:
             L_band = L[:, self.lo : self.hi]
             R_band = R[:, : self.hi - self.lo]
+            # Do nhanh chat luong khop vung noi (khong tinh trong che do nhanh neu band rong)
+            valid_m = (L_band[::4, ::2].sum(axis=2) > 15) & (R_band[::4, ::2].sum(axis=2) > 15)
+            if np.any(valid_m):
+                d_sub = np.abs(L_band[::4, ::2][valid_m].astype(np.float32) - R_band[::4, ::2][valid_m].astype(np.float32))
+                self.last_seam_mae = float(d_sub.mean())
+                self.last_luma_diff = float(abs(L_band[::4, ::2][valid_m].mean() - R_band[::4, ::2][valid_m].mean()))
             if self.dynamic_seam:
                 out[:, self.lo : self.hi] = self._dynamic_blend_band(L_band, R_band)
             else:
                 band = L_band.astype(np.float32) * self.alpha + R_band.astype(np.float32) * (1.0 - self.alpha)
                 out[:, self.lo : self.hi] = band.astype(np.uint8)
 
-        if self.crop:
+        if self.crop and not self.precropped:
             out = out[self.y0 : self.y1, self.x0 : self.x1]
         return np.ascontiguousarray(out)
 
@@ -496,6 +521,9 @@ def parse_args():
     p.add_argument("--swap", action="store_true", help="Dao vi tri Trai/Phai giua CAM0 va CAM1")
     p.add_argument("--network", type=str, default="ssd-mobilenet-v2", help="Model AI")
     p.add_argument("--threshold", type=float, default=0.45, help="Nguong tin cay (0.0 - 1.0)")
+    p.add_argument("--frame-skip", type=int, default=1, help="Chay AI moi N khung hinh (1=moi frame, 2=cach frame)")
+    p.add_argument("--no-ai", action="store_true", help="Tat AI de do FPS thuan ghep 2 camera")
+    p.add_argument("--headless", action="store_true", help="Khong hien thi cua so de do FPS toi da")
     return p.parse_args()
 
 
@@ -536,10 +564,12 @@ def main():
     print("=" * 68)
 
     net = None
-    if USE_JETSON_INFERENCE:
+    if not args.no_ai and USE_JETSON_INFERENCE:
         print(f"[AI] Dang nap model TensorRT: {args.network}...")
         net = jetson.inference.detectNet(args.network, threshold=args.threshold)
         print("[AI] San sang nhan dien!")
+    elif args.no_ai:
+        print("[INFO] Che do --no-ai: Chi do FPS va chat luong ghep 2 camera.")
     else:
         print("[CANH BAO] Chua co jetson.inference, chi hien thi hinh ghep.")
 
@@ -554,11 +584,18 @@ def main():
     print("  'v'       : Bat/tat duong noi dong tranh cat vat (Dynamic Seam)")
     print("  'g'       : Bat/tat can bang do sang & mau sac 2 cam (Gain Comp)")
     print("  'w' / 's' : Chinh lech cao thap CAM phai")
-    print("  'x'       : Dao Trai <-> Phai")
+    print("  'x'       : Dao Trai <-> Phai | 'p' : Chup anh kiem tra chat luong")
     print("  'c'       : TU DONG uoc luong FOV + goc + lech doc (huong cam vao canh XA >= 3m)")
     print("  'l'       : Luu cau hinh | 'q' : Thoat\n")
 
     prev_time = time.time()
+    frame_idx = 0
+    fps_hist = []
+    stitch_ms_hist = []
+    ai_ms_hist = []
+    disp_ms_hist = []
+    last_boxes = []
+    sharpness = 0.0
 
     try:
         while True:
@@ -568,26 +605,35 @@ def main():
                 time.sleep(0.01)
                 continue
 
+            t0 = time.perf_counter()
             frame = stitcher.stitch(img0, img1)
             if args.out_width > 0:
                 H0, W0 = frame.shape[:2]
                 target_h = args.out_height if args.out_height > 0 else int(H0 * (args.out_width / float(W0)))
                 frame = cv2.resize(frame, (args.out_width, target_h), interpolation=cv2.INTER_LINEAR)
+            t_stitch_ms = (time.perf_counter() - t0) * 1000.0
 
-            obj_count = 0
+            frame_idx += 1
+            t1 = time.perf_counter()
             if net is not None:
-                rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                cuda_img = jetson.utils.cudaFromNumpy(rgb_frame)
-                detections = net.Detect(cuda_img, overlay="none")
-                obj_count = len(detections)
-                for det in detections:
-                    x1, y1 = int(det.Left), int(det.Top)
-                    x2, y2 = int(det.Right), int(det.Bottom)
-                    label = net.GetClassDesc(det.ClassID)
+                if frame_idx % max(1, args.frame_skip) == 0 or not last_boxes:
+                    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    cuda_img = jetson.utils.cudaFromNumpy(rgb_frame)
+                    detections = net.Detect(cuda_img, overlay="none")
+                    last_boxes = [
+                        (int(d.Left), int(d.Top), int(d.Right), int(d.Bottom), net.GetClassDesc(d.ClassID), d.Confidence)
+                        for d in detections
+                    ]
+            t_ai_ms = (time.perf_counter() - t1) * 1000.0
+
+            t2 = time.perf_counter()
+            obj_count = len(last_boxes)
+            if not args.headless:
+                for (x1, y1, x2, y2, label, conf) in last_boxes:
                     cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
                     cv2.putText(
                         frame,
-                        f"{label} {det.Confidence:.2f}",
+                        f"{label} {conf:.2f}",
                         (x1, max(y1 - 8, 15)),
                         cv2.FONT_HERSHEY_SIMPLEX,
                         0.5,
@@ -596,37 +642,81 @@ def main():
                     )
 
             now = time.time()
-            fps = 1.0 / (now - prev_time) if (now - prev_time) > 0 else 0.0
+            dt = now - prev_time
             prev_time = now
+            fps_inst = 1.0 / dt if dt > 0 else 0.0
+            fps_hist.append(fps_inst)
+            stitch_ms_hist.append(t_stitch_ms)
+            ai_ms_hist.append(t_ai_ms)
+            if len(fps_hist) > 30:
+                fps_hist.pop(0)
+                stitch_ms_hist.pop(0)
+                ai_ms_hist.pop(0)
+            avg_fps = sum(fps_hist) / len(fps_hist)
 
-            H, W = frame.shape[:2]
-            cv2.rectangle(frame, (0, H - 34), (W, H), (0, 0, 0), -1)
-            cv2.putText(
-                frame,
-                f"{W}x{H} {stitcher.lens} ang:{stitcher.cam_angle:.1f} D:{stitcher.focus_dist:.2f}m "
-                f"B:{stitcher.baseline*100:.1f}cm bl:{stitcher.blend} OBJ:{obj_count}",
-                (8, H - 11),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.48,
-                (0, 255, 0),
-                1,
-            )
-            cv2.putText(
-                frame,
-                f"FPS:{fps:.1f}",
-                (W - 95, H - 11),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.5,
-                (255, 255, 255),
-                1,
-            )
+            if frame_idx % 15 == 0:
+                gray_small = cv2.cvtColor(frame[::2, ::2], cv2.COLOR_BGR2GRAY)
+                sharpness = float(cv2.Laplacian(gray_small, cv2.CV_64F).var())
 
-            cv2.imshow("DUAL CAM PANORAMA + AI", frame)
+            if not args.headless:
+                H, W = frame.shape[:2]
+                cv2.rectangle(frame, (0, H - 34), (W, H), (0, 0, 0), -1)
+                cv2.putText(
+                    frame,
+                    f"{W}x{H} ang:{stitcher.cam_angle:.1f} D:{stitcher.focus_dist:.2f}m "
+                    f"MAE:{stitcher.last_seam_mae:.1f} OBJ:{obj_count}",
+                    (8, H - 11),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.48,
+                    (0, 255, 0),
+                    1,
+                )
+                cv2.putText(
+                    frame,
+                    f"FPS:{avg_fps:.1f}",
+                    (W - 95, H - 11),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.5,
+                    (255, 255, 255),
+                    1,
+                )
+                cv2.imshow("DUAL CAM PANORAMA + AI", frame)
+                key = cv2.waitKey(1) & 0xFF
+            else:
+                key = 255
 
-            key = cv2.waitKey(1) & 0xFF
+            t_disp_ms = (time.perf_counter() - t2) * 1000.0
+            disp_ms_hist.append(t_disp_ms)
+            if len(disp_ms_hist) > 30:
+                disp_ms_hist.pop(0)
+
+            if frame_idx % 30 == 0:
+                avg_st = sum(stitch_ms_hist) / len(stitch_ms_hist)
+                avg_ai = sum(ai_ms_hist) / len(ai_ms_hist)
+                avg_dp = sum(disp_ms_hist) / len(disp_ms_hist)
+                net_fps = net.GetNetworkFPS() if net is not None else 0.0
+                print(
+                    f"[BENCH] FPS:{avg_fps:4.1f} (Net:{net_fps:4.1f}) | "
+                    f"Stitch:{avg_st:4.1f}ms AI:{avg_ai:4.1f}ms Disp:{avg_dp:4.1f}ms | "
+                    f"SeamMAE:{stitcher.last_seam_mae:4.1f} LumaDiff:{stitcher.last_luma_diff:4.1f} Sharp:{sharpness:5.0f}"
+                )
+
+            if args.headless:
+                continue
+
             changed = True
             if key == ord("q"):
                 break
+            elif key == ord("p"):
+                os.makedirs("captures", exist_ok=True)
+                cv2.imwrite("captures/cam0_raw.jpg", img0)
+                cv2.imwrite("captures/cam1_raw.jpg", img1)
+                cv2.imwrite("captures/stitched_result.jpg", frame)
+                print(
+                    f"[SNAPSHOT] Da luu vao captures/ | SeamMAE={stitcher.last_seam_mae:.1f} "
+                    f"LumaDiff={stitcher.last_luma_diff:.1f} Sharpness={sharpness:.0f}"
+                )
+                changed = False
             elif key == ord("-"):
                 stitcher.focus_dist = max(0.18, round(stitcher.focus_dist - 0.05, 2))
             elif key == ord("="):
